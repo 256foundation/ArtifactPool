@@ -8,6 +8,8 @@ import inspect
 import json
 import logging
 import secrets
+import time
+from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
 from .replay import ReplayArtifact, ShareResult
@@ -147,7 +149,10 @@ class StratumServer:
         self._rotation_task: asyncio.Task[None] | None = None
         self._rotation_lock: asyncio.Lock | None = None
         self._job_served_event: asyncio.Event | None = None
+        self._rotation_wakeup_event: asyncio.Event | None = None
         self._catalog_complete_event: asyncio.Event | None = None
+        self._job_served_at: float | None = None
+        self._job_served_at_utc: str | None = None
 
     @property
     def artifact(self) -> ReplayArtifact:
@@ -169,6 +174,7 @@ class StratumServer:
 
     async def start(self, host: str, port: int) -> asyncio.AbstractServer:
         self._job_served_event = asyncio.Event()
+        self._rotation_wakeup_event = asyncio.Event()
         self._catalog_complete_event = asyncio.Event()
         listener = await asyncio.start_server(
             self._accept,
@@ -202,7 +208,20 @@ class StratumServer:
                 raise RuntimeError("server has not been started")
             await self._job_served_event.wait()
             expected_job_id = self.current_job.job_id
-            await asyncio.sleep(self.rotation_seconds)
+            served_at = self._job_served_at
+            if served_at is None:
+                continue
+            remaining = max(0.0, self.rotation_seconds - (time.monotonic() - served_at))
+            if self._rotation_wakeup_event is None:
+                raise RuntimeError("server has not been started")
+            self._rotation_wakeup_event.clear()
+            try:
+                await asyncio.wait_for(
+                    self._rotation_wakeup_event.wait(), timeout=remaining
+                )
+                continue
+            except asyncio.TimeoutError:
+                pass
             await self.rotate(expected_job_id=expected_job_id)
             if (
                 self._catalog_complete_event is not None
@@ -217,7 +236,48 @@ class StratumServer:
 
     def mark_job_served(self, job: ReplayJob) -> None:
         if job.job_id == self.current_job.job_id and self._job_served_event is not None:
+            if not self._job_served_event.is_set():
+                self._job_served_at = time.monotonic()
+                self._job_served_at_utc = datetime.now(timezone.utc).isoformat()
             self._job_served_event.set()
+            if self._rotation_wakeup_event is not None:
+                self._rotation_wakeup_event.set()
+
+    def runtime_status(self) -> dict[str, Any]:
+        elapsed = (
+            max(0.0, time.monotonic() - self._job_served_at)
+            if self._job_served_at is not None
+            else None
+        )
+        sessions = []
+        for session in sorted(self._sessions, key=lambda item: item.session_id):
+            sessions.append(
+                {
+                    "session_id": session.session_id,
+                    "worker": session.worker,
+                    "peer": session.peer,
+                    "connected_at": session.connected_at,
+                    "subscribed": session.subscribed,
+                    "authorized": session.authorized,
+                    "job_id": session.current_job_id,
+                }
+            )
+        return {
+            "catalog_index": self._artifact_index,
+            "catalog_total": len(self.artifacts),
+            "catalog_mode": "loop" if self.loop_catalog else "once",
+            "run_id": self._run_id,
+            "pass": (self.current_job.sequence - 1) // len(self.artifacts) + 1,
+            "job_id": self.current_job.job_id,
+            "job_served_at": self._job_served_at_utc,
+            "job_elapsed_seconds": elapsed,
+            "rotation_seconds": self.rotation_seconds,
+            "difficulty": self.difficulty,
+            "accepted_shares": self.accepted_shares,
+            "rejected_shares": self.rejected_shares,
+            "rediscoveries": self.rediscoveries,
+            "sessions": sessions,
+        }
 
     async def rotate(self, *, expected_job_id: str | None = None) -> None:
         if self._rotation_lock is None:
@@ -236,6 +296,8 @@ class StratumServer:
             else:
                 self._artifact_index += 1
             self._job_served_event.clear()
+            self._job_served_at = None
+            self._job_served_at_utc = None
             self.current_job = self._make_job(self.artifacts[self._artifact_index])
             for session in list(self._sessions):
                 session.seen_submissions = {
@@ -315,6 +377,9 @@ class StratumServer:
                     height=job.artifact.height,
                     nonce=submission.nonce,
                     extranonce2=submission.extranonce2_hex,
+                    job_id=job.job_id,
+                    run_id=self._run_id,
+                    catalog_pass=(job.sequence - 1) // len(self.artifacts) + 1,
                 )
 
         if self.on_share is not None:
@@ -341,6 +406,8 @@ class StratumSession:
         self.job_sent = False
         self.version_rolling_negotiated = False
         self.worker: str | None = None
+        self.connected_at = datetime.now(timezone.utc).isoformat()
+        self.current_job_id: str | None = None
         self.seen_submissions: set[tuple[str, str, int, int, int]] = set()
         self._send_lock = asyncio.Lock()
         peer = writer.get_extra_info("peername")
@@ -474,6 +541,7 @@ class StratumSession:
             ),
         )
         self.job_sent = True
+        self.current_job_id = job.job_id
         self.server.mark_job_served(job)
         LOGGER.info(
             "job sent session=%s worker=%s job=%s height=%s difficulty=%s",
@@ -489,6 +557,8 @@ class StratumSession:
                 job_id=job.job_id,
                 block_hash=job.artifact.block_hash,
                 height=job.artifact.height,
+                run_id=self.server._run_id,
+                catalog_pass=(job.sequence - 1) // len(self.server.artifacts) + 1,
             )
 
     async def _submit(self, request_id: Any, params: list[Any]) -> None:

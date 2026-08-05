@@ -147,8 +147,7 @@ Strict replay can reply to `mining.configure` with a successful zero mask:
 }
 ```
 
-On a Gamma 601 with an ESP-Miner v2.11 development build based on commit
-`82ceb6d`, a zero mask produced
+On a Gamma 601 with an ESP-Miner v2.11 a zero mask produced
 no ASIC tickets. The successful profile uses a small contiguous mask beginning
 at BIP320 bit 13. The notified base version has those bits cleared, so the exact
 historical version is one of the first few roll positions. For block 845,123,
@@ -279,13 +278,13 @@ Miner                                      artifactPool
   |-------------------------------------------->|
   |       true                                  |
   |<--------------------------------------------|
-  |       mining.set_difficulty(256)             |
+  |       mining.set_difficulty(256)            |
   |<--------------------------------------------|
-  |       mining.notify(historical artifact)     |
+  |       mining.notify(historical artifact)    |
   |<--------------------------------------------|
   |                                             |
-  | mining.submit(worker, job, en2, time,        |
-  |               nonce, version_bits)           |
+  | mining.submit(worker, job, en2, time,       |
+  |               nonce, version_bits)          |
   |-------------------------------------------->|
   |       accepted or rejected                  |
   |<--------------------------------------------|
@@ -645,7 +644,7 @@ nonce=a57600c8 extranonce2=00
 
 Hardware validation used an unmodified Bitaxe Gamma 601 at stock frequency over
 its normal Stratum V1 pool configuration. The device ran an ESP-Miner v2.11
-development build based on commit `82ceb6d` and hashed at about 1.0 TH/s.
+and hashed at about 1.0 TH/s.
 
 The first artifact, block 845,484, verified the handshake, extranonce counter,
 version rolling, previous-hash encoding, and normal difficulty-256 shares. Its
@@ -700,7 +699,8 @@ headers match the compatibility profile.
 Run the pool as a normal foreground process with a ten-second timeout. A
 rediscovery advances to the next artifact immediately; otherwise the timeout
 prevents one incompatible artifact from stopping the experiment. In `loop`
-mode, the artifact after the final entry is the first catalog entry:
+mode, the artifact after the final entry is the first catalog entry. The same
+process serves a read-only web dashboard on port 8080:
 
 ```shell
 PYTHONPATH=src python3 -m artifactpool.server_cli \
@@ -714,6 +714,21 @@ PYTHONPATH=src python3 -m artifactpool.server_cli \
   --catalog-mode loop \
   --stats-db var/artifactpool-stats.sqlite3
 ```
+
+Open `http://POOL_HOST:8080/` from a browser on the same trusted network. The
+dashboard shows the current catalog position and rotation countdown, connected
+worker names and peers, each worker's catalog completion, and a filterable
+ledger with separate `This loop` and `Previous loops` outcomes. The active loop
+uses `Pending`, `Current`, `Not found`, or `Found`; previous loops retain their
+last aggregate `Found` or `Not found` result. `Not found` means the job was
+served and artifactPool advanced without an exact historical rediscovery.
+Persistent previous-loop outcomes require `--stats-db`; without it, only the
+current process state is available.
+
+The dashboard binds to the Stratum `--host` by default. Use
+`--dashboard-host 127.0.0.1`, `--dashboard-port PORT`, or `--no-dashboard` to
+change or disable it. It has no authentication and must not be exposed outside
+a trusted network.
 
 To make one pass and then exit, change the mode:
 

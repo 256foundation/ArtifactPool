@@ -196,6 +196,29 @@ class CatalogRotationTests(unittest.IsolatedAsyncioTestCase):
             await listener.wait_closed()
             await server.stop()
 
+    async def test_immediate_advance_resets_next_job_deadline(self) -> None:
+        server = StratumServer(
+            [self.first, self.second],
+            difficulty=256,
+            version_mask=0xE000,
+            rotation_seconds=0.1,
+            loop_catalog=False,
+        )
+        listener = await server.start("127.0.0.1", 0)
+        try:
+            server.mark_job_served(server.current_job)
+            await asyncio.sleep(0.06)
+            await server.rotate()
+            server.mark_job_served(server.current_job)
+            await asyncio.sleep(0.06)
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(server.wait_catalog_complete(), 0.005)
+            await asyncio.wait_for(server.wait_catalog_complete(), 0.06)
+        finally:
+            listener.close()
+            await listener.wait_closed()
+            await server.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#11140f">
+  <title>artifactPool · Replay Monitor</title>
+  <link rel="stylesheet" href="/dashboard.css">
+</head>
+<body>
+  <main>
+    <header class="masthead">
+      <div>
+        <p class="eyebrow">Bitcoin proof-of-work replay</p>
+        <h1>artifact<span>Pool</span></h1>
+      </div>
+      <div class="live"><i></i><span id="connection-label">Connecting</span></div>
+    </header>
+
+    <section class="hero" aria-labelledby="current-title">
+      <div>
+        <p class="eyebrow">Now serving</p>
+        <h2 id="current-title">Block —</h2>
+        <p class="hash" id="current-hash">Waiting for pool state</p>
+      </div>
+      <div class="dial" aria-label="Current job time remaining">
+        <strong id="countdown">—</strong><span>seconds</span>
+      </div>
+    </section>
+
+    <section class="metrics" aria-label="Pool summary">
+      <article><span>Catalog position</span><strong id="position">—</strong><small id="pass">—</small></article>
+      <article><span>Connected miners</span><strong id="miner-count">—</strong><small id="mode">—</small></article>
+      <article><span>Found this loop</span><strong id="found-count">—</strong><small id="tested-count">—</small></article>
+      <article><span>Pool difficulty</span><strong id="difficulty">—</strong><small>Stratum share target</small></article>
+    </section>
+
+    <section class="worker-panel">
+      <div class="section-heading">
+        <div><p class="eyebrow">Miner progress</p><h2 id="worker-title">No worker history</h2></div>
+        <label>Worker<select id="worker-select" aria-label="Choose worker"></select></label>
+      </div>
+      <div id="worker-detail" class="worker-detail"></div>
+      <div class="progress-track" aria-label="Catalog completion"><div id="progress-bar"></div></div>
+      <div class="progress-caption"><span id="progress-text">0 of 0 tested</span><span id="progress-percent">0%</span></div>
+    </section>
+
+    <section class="catalog-section">
+      <div class="section-heading catalog-heading">
+        <div><p class="eyebrow">Artifact ledger</p><h2>Current catalog</h2></div>
+        <div class="filters" id="filters" aria-label="Filter artifacts">
+          <button class="active" data-filter="all">All</button><button data-filter="found">Found</button><button data-filter="not_found">Not found</button><button data-filter="pending">Pending</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Position</th><th>Block</th><th>This loop</th><th>Previous loops</th><th>Block hash</th><th>Winning nonce</th><th>Block time</th></tr></thead>
+          <tbody id="artifact-rows"><tr><td colspan="7" class="empty">Loading catalog…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+    <footer><span>Read-only monitor</span><span id="updated">Not yet updated</span></footer>
+  </main>
+  <script src="/dashboard.js" defer></script>
+</body>
+</html>

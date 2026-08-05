@@ -8,6 +8,7 @@ import logging
 from pathlib import Path
 
 from .catalog import load_catalog
+from .dashboard import DashboardServer, DashboardState
 from .replay import ReplayArtifact, ReplayArtifactError
 from .stratum import StratumServer
 from .tracking import ArtifactTracker
@@ -103,6 +104,21 @@ def _parser() -> argparse.ArgumentParser:
         help="SQLite database for persistent miner/artifact statistics",
     )
     parser.add_argument(
+        "--dashboard-host",
+        help="dashboard address (default: same as --host)",
+    )
+    parser.add_argument(
+        "--dashboard-port",
+        type=int,
+        default=8080,
+        help="HTTP dashboard port (default: 8080)",
+    )
+    parser.add_argument(
+        "--no-dashboard",
+        action="store_true",
+        help="disable the HTTP dashboard",
+    )
+    parser.add_argument(
         "--log-level",
         choices=("DEBUG", "INFO", "WARNING", "ERROR"),
         default="INFO",
@@ -130,21 +146,33 @@ async def _serve(
         tracker=tracker,
     )
     listener = await server.start(args.host, args.port)
-    addresses = ", ".join(str(sock.getsockname()) for sock in listener.sockets or [])
-    logging.getLogger("artifactpool").info(
-        "artifactPool listening on %s artifacts=%s first_height=%s "
-        "difficulty=%s version_mask=%08x version_bits_mode=%s rotation=%ss "
-        "catalog_mode=%s",
-        addresses,
-        len(artifacts),
-        artifacts[0].height,
-        args.difficulty,
-        args.version_mask,
-        args.version_bits_mode,
-        args.rotation_seconds if rotating else 0,
-        args.catalog_mode if rotating else "single-artifact",
-    )
+    dashboard = DashboardServer(DashboardState(server, artifacts, tracker))
+    dashboard_host = args.dashboard_host or args.host
     try:
+        if not args.no_dashboard:
+            await dashboard.start(dashboard_host, args.dashboard_port)
+        addresses = ", ".join(
+            str(sock.getsockname()) for sock in listener.sockets or []
+        )
+        logging.getLogger("artifactpool").info(
+            "artifactPool listening on %s artifacts=%s first_height=%s "
+            "difficulty=%s version_mask=%08x version_bits_mode=%s rotation=%ss "
+            "catalog_mode=%s",
+            addresses,
+            len(artifacts),
+            artifacts[0].height,
+            args.difficulty,
+            args.version_mask,
+            args.version_bits_mode,
+            args.rotation_seconds if rotating else 0,
+            args.catalog_mode if rotating else "single-artifact",
+        )
+        if not args.no_dashboard:
+            logging.getLogger("artifactpool").info(
+                "dashboard listening on http://%s:%s",
+                dashboard_host,
+                args.dashboard_port,
+            )
         async with listener:
             if rotating and args.catalog_mode == "once":
                 await server.wait_catalog_complete()
@@ -155,6 +183,7 @@ async def _serve(
             else:
                 await listener.serve_forever()
     finally:
+        await dashboard.stop()
         await server.stop()
 
 
@@ -167,6 +196,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--difficulty must be positive")
     if args.rotation_seconds <= 0:
         parser.error("--rotation-seconds must be positive")
+    if not 1 <= args.dashboard_port <= 65535:
+        parser.error("--dashboard-port must be between 1 and 65535")
+    if not args.no_dashboard and args.dashboard_port == args.port and (
+        args.dashboard_host is None or args.dashboard_host == args.host
+    ):
+        parser.error("Stratum and dashboard ports must differ")
 
     logging.basicConfig(
         level=getattr(logging, args.log_level),
