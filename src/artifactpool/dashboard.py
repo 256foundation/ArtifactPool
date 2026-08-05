@@ -6,9 +6,17 @@ import asyncio
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 from typing import Any
 from urllib.parse import urlsplit
 
+from .bitcoin import (
+    decimal_string,
+    difficulty_for_hash,
+    difficulty_for_target,
+    parse_transaction_bytes,
+    sha256d,
+)
 from .replay import ReplayArtifact
 from .stratum import StratumServer
 from .tracking import ArtifactTracker
@@ -16,6 +24,37 @@ from .tracking import ArtifactTracker
 
 MAX_REQUEST_SIZE = 16 * 1024
 WEB_ROOT = Path(__file__).with_name("web")
+
+
+def artifact_block_details(artifact: ReplayArtifact) -> dict[str, Any]:
+    coinbase = parse_transaction_bytes(
+        artifact.coinbase1
+        + artifact.extranonce1
+        + artifact.winning_extranonce2
+        + artifact.coinbase2
+    )
+    script_sig = coinbase.first_input_script
+    slash_tags = re.findall(rb"/[\x20-\x7e]{2,}/", script_sig)
+    candidates = slash_tags or re.findall(rb"[\x20-\x7e]{4,}", script_sig)
+    printable = [
+        match.decode("ascii").strip()
+        for match in candidates
+        if match.decode("ascii").strip()
+    ]
+    return {
+        "coinbase_message": " · ".join(printable) or "No printable pool tag",
+        "script_sig_hex": script_sig.hex(),
+        "script_sig_size": len(script_sig),
+        "network_difficulty": decimal_string(
+            difficulty_for_target(artifact.historical_target)
+        ),
+        "winning_hash_difficulty": decimal_string(
+            difficulty_for_hash(sha256d(artifact.header_raw))
+        ),
+        "nbits": f"{artifact.nbits:08x}",
+        "version": f"{artifact.version:08x}",
+        "merkle_branch_depth": len(artifact.merkle_branch),
+    }
 
 
 class DashboardState:
@@ -115,6 +154,9 @@ class DashboardState:
         return {
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "runtime": runtime,
+            "current_block": artifact_block_details(
+                self.artifacts[runtime["catalog_index"]]
+            ),
             "workers": workers,
             "artifacts": artifacts,
         }

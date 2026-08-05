@@ -725,6 +725,15 @@ served and artifactPool advanced without an exact historical rediscovery.
 Persistent previous-loop outcomes require `--stats-db`; without it, only the
 current process state is available.
 
+The current-block card parses printable pool tags and messages from the
+historical coinbase scriptSig and exposes the full scriptSig hex. It also shows
+the block timestamp, network and winning-hash difficulties, compact target,
+version, winning nonce, and coinbase Merkle-branch depth.
+
+The artifact ledger automatically centers the active catalog row when the pool
+advances. Only the ledger scrolls; the surrounding page stays in place. The
+active row remains visible even when a result filter is selected.
+
 The dashboard binds to the Stratum `--host` by default. Use
 `--dashboard-host 127.0.0.1`, `--dashboard-port PORT`, or `--no-dashboard` to
 change or disable it. It has no authentication and must not be exposed outside

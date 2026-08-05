@@ -18,10 +18,21 @@
     </header>
 
     <section class="hero" aria-labelledby="current-title">
-      <div>
+      <div class="hero-main">
         <p class="eyebrow">Now serving</p>
         <h2 id="current-title">Block —</h2>
         <p class="hash" id="current-hash">Waiting for pool state</p>
+        <div class="coinbase-message"><span>Coinbase message</span><strong id="coinbase-message">—</strong></div>
+        <div class="block-facts" aria-label="Current block details">
+          <div><span>Block time</span><strong id="block-time">—</strong></div>
+          <div><span>Network difficulty</span><strong id="network-difficulty">—</strong></div>
+          <div><span>Winning hash difficulty</span><strong id="hash-difficulty">—</strong></div>
+          <div><span>nBits</span><strong id="block-nbits">—</strong></div>
+          <div><span>Version</span><strong id="block-version">—</strong></div>
+          <div><span>Winning nonce</span><strong id="block-nonce">—</strong></div>
+          <div><span>Merkle branch</span><strong id="merkle-depth">—</strong></div>
+        </div>
+        <details class="script-sig"><summary>Parsed coinbase scriptSig · <span id="script-size">—</span></summary><code id="script-sig">—</code></details>
       </div>
       <div class="dial" aria-label="Current job time remaining">
         <strong id="countdown">—</strong><span>seconds</span>

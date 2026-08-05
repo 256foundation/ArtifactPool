@@ -6,7 +6,11 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from artifactpool.dashboard import DashboardServer, DashboardState
+from artifactpool.dashboard import (
+    DashboardServer,
+    DashboardState,
+    artifact_block_details,
+)
 from artifactpool.replay import ReplayArtifact
 from artifactpool.tracking import ArtifactTracker
 
@@ -49,6 +53,14 @@ class FakeStratumServer:
 
 
 class DashboardStateTests(unittest.TestCase):
+    def test_parses_coinbase_message_and_block_details(self) -> None:
+        details = artifact_block_details(ARTIFACTS[1])
+        self.assertEqual("/Foundry USA Pool #dropgold/", details["coinbase_message"])
+        self.assertEqual(49, details["script_sig_size"])
+        self.assertEqual("170355f0", details["nbits"])
+        self.assertEqual(12, details["merkle_branch_depth"])
+        self.assertTrue(details["network_difficulty"].startswith("84381461788831"))
+
     def test_catalog_outcomes_and_connected_worker_progress(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             tracker = ArtifactTracker(Path(temporary) / "stats.sqlite3")
