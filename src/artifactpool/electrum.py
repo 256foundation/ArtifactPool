@@ -8,6 +8,8 @@ import socket
 import ssl
 from typing import Any, BinaryIO
 
+from . import __version__
+
 
 MAINNET_GENESIS_HASH = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
 MAX_RESPONSE_SIZE = 8 * 1024 * 1024
@@ -27,6 +29,8 @@ class ElectrumArtifactData:
 
 
 def parse_server_address(server: str, *, use_ssl: bool) -> tuple[str, int]:
+    if not server or any(c.isspace() or c in "/?#@\\" for c in server):
+        raise ElectrumError("invalid Electrum host")
     default_port = 50002 if use_ssl else 50001
     if server.startswith("["):
         closing = server.find("]")
@@ -34,6 +38,8 @@ def parse_server_address(server: str, *, use_ssl: bool) -> tuple[str, int]:
             raise ElectrumError("malformed bracketed IPv6 Electrum address")
         host = server[1:closing]
         suffix = server[closing + 1 :]
+        if not host:
+            raise ElectrumError("missing Electrum host")
         if not suffix:
             return host, default_port
         if not suffix.startswith(":"):
@@ -75,6 +81,7 @@ class ElectrumClient:
             connection = socket.create_connection(
                 (self.host, self.port), timeout=self.timeout
             )
+            self._socket = connection
             connection.settimeout(self.timeout)
             if self.use_ssl:
                 context = ssl.create_default_context()
@@ -86,7 +93,7 @@ class ElectrumClient:
                     server_hostname=self.host if self.verify_tls else None,
                 )
             self._socket = connection
-            self._stream = connection.makefile("rwb", buffering=0)
+            self._stream = connection.makefile("rb")
             return self
         except (OSError, ssl.SSLError) as error:
             self.close()
@@ -112,7 +119,7 @@ class ElectrumClient:
             self._socket = None
 
     def call(self, method: str, *params: Any) -> Any:
-        if self._stream is None:
+        if self._stream is None or self._socket is None:
             raise ElectrumError("Electrum client is not connected")
         request_id = self._next_id
         self._next_id += 1
@@ -127,7 +134,7 @@ class ElectrumClient:
         ).encode("utf-8") + b"\n"
 
         try:
-            self._stream.write(request)
+            self._socket.sendall(request)
             for _ in range(100):
                 response_line = self._stream.readline(MAX_RESPONSE_SIZE + 1)
                 if not response_line:
@@ -164,7 +171,7 @@ class ElectrumClient:
         return response["result"]
 
     def negotiate(self) -> str:
-        version_result = self.call("server.version", "artifactPool/0.1", "1.4")
+        version_result = self.call("server.version", f"artifactPool/{__version__}", "1.4")
         if (
             not isinstance(version_result, list)
             or len(version_result) != 2
@@ -182,10 +189,11 @@ class ElectrumClient:
             )
         return str(version_result[0])
 
-    def artifact_data(self, height: int) -> ElectrumArtifactData:
+    def artifact_data(self, height: int, *, header_hex: str | None = None) -> ElectrumArtifactData:
         if height < 0:
             raise ElectrumError("block height cannot be negative")
-        header_hex = self.call("blockchain.block.header", height)
+        if header_hex is None:
+            header_hex = self.call("blockchain.block.header", height)
         position = self.call(
             "blockchain.transaction.id_from_pos", height, 0, True
         )

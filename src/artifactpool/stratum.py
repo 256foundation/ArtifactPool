@@ -7,16 +7,19 @@ from dataclasses import dataclass
 import inspect
 import json
 import logging
+import math
 import secrets
 import time
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
-from .replay import ReplayArtifact, ShareResult
+from .replay import DIFFICULTY_ONE_TARGET, ReplayArtifact, ShareResult
 
 
 LOGGER = logging.getLogger("artifactpool.stratum")
 MAX_MESSAGE_SIZE = 1024 * 1024
+# ESP-Miner stores the wire ID in a 32-byte buffer including the terminator.
+MAX_JOB_ID_BYTES = 31
 BIP320_VERSION_ROLLING_MASK = 0x1FFFE000
 
 
@@ -41,7 +44,12 @@ class Submission:
 class ReplayJob:
     job_id: str
     artifact: ReplayArtifact
-    sequence: int
+    run_id: str
+    catalog_pass: int
+
+    @property
+    def tracking_id(self) -> str:
+        return f"{self.run_id}:{self.job_id}"
 
 
 ShareCallback = Callable[
@@ -61,13 +69,14 @@ def _fixed_hex(value: Any, field: str, *, byte_length: int) -> tuple[str, bytes]
         decoded = bytes.fromhex(value)
     except ValueError as error:
         raise StratumRequestError(-32602, f"{field} is malformed hex") from error
+    if len(decoded) != byte_length:
+        raise StratumRequestError(-32602, f"{field} is malformed hex")
     return value.lower(), decoded
 
 
 def _uint32_hex(value: Any, field: str) -> int:
-    text, decoded = _fixed_hex(value, field, byte_length=4)
-    del decoded
-    return int(text, 16)
+    _, decoded = _fixed_hex(value, field, byte_length=4)
+    return int.from_bytes(decoded, "big")
 
 
 class StratumServer:
@@ -92,40 +101,14 @@ class StratumServer:
             raise ValueError("version mask contains bits outside the BIP320 field")
         if version_bits_mode not in {"bip310", "bitaxe"}:
             raise ValueError("unsupported version-bits mode")
-        if rotation_seconds < 0:
-            raise ValueError("rotation seconds cannot be negative")
+        if not math.isfinite(rotation_seconds) or rotation_seconds < 0:
+            raise ValueError("rotation seconds must be finite and nonnegative")
         artifacts = (
             [artifact]
             if isinstance(artifact, ReplayArtifact)
             else list(artifact)
         )
-        if not artifacts:
-            raise ValueError("at least one artifact is required")
-        first_identity = (artifacts[0].extranonce1, artifacts[0].extranonce2_size)
-        for candidate in artifacts:
-            if (candidate.extranonce1, candidate.extranonce2_size) != first_identity:
-                raise ValueError(
-                    "all catalog artifacts must share extranonce1 and extranonce2 size"
-                )
-            winning_version_bits = (
-                candidate.version & version_mask
-                if version_bits_mode == "bip310"
-                else 0
-            )
-            known_result = candidate.validate_share(
-                extranonce2=candidate.winning_extranonce2,
-                ntime=candidate.ntime,
-                nonce=candidate.winning_nonce,
-                version_bits=winning_version_bits,
-                version_mask=version_mask,
-                share_difficulty=difficulty,
-                version_bits_mode=version_bits_mode,
-            )
-            if not known_result.accepted:
-                raise ValueError(
-                    "configured share difficulty is higher than an artifact's "
-                    "winning hash difficulty"
-                )
+        self.verify_catalog(artifacts, difficulty)
         self.artifacts = tuple(artifacts)
         self.difficulty = difficulty
         self.version_mask = version_mask
@@ -138,35 +121,94 @@ class StratumServer:
         self.connections = 0
         self.accepted_shares = 0
         self.rejected_shares = 0
+        self.duplicate_shares = 0
         self.rediscoveries = 0
         self._next_session_id = 1
         self._artifact_index = 0
         self._job_sequence = 0
-        self._run_id = secrets.token_hex(4)
+        self._run_id = secrets.token_hex(8)
         self._jobs: dict[str, ReplayJob] = {}
-        self.current_job = self._make_job(self.artifacts[0])
+        self.current_job = self._make_job(self.artifacts[0]) if self.artifacts else None
         self._sessions: set[StratumSession] = set()
+        self._listener: asyncio.AbstractServer | None = None
         self._rotation_task: asyncio.Task[None] | None = None
-        self._rotation_lock: asyncio.Lock | None = None
+        self._rotation_lock = asyncio.Lock()
         self._job_served_event: asyncio.Event | None = None
         self._rotation_wakeup_event: asyncio.Event | None = None
         self._catalog_complete_event: asyncio.Event | None = None
         self._job_served_at: float | None = None
         self._job_served_at_utc: str | None = None
 
+    @staticmethod
+    def verify_catalog(artifacts: Sequence[ReplayArtifact], difficulty: int) -> None:
+        if not artifacts:
+            return
+        first_identity = (artifacts[0].extranonce1, artifacts[0].extranonce2_size)
+        share_target = DIFFICULTY_ONE_TARGET // difficulty
+        for candidate in artifacts:
+            if (candidate.extranonce1, candidate.extranonce2_size) != first_identity:
+                raise ValueError(
+                    "all catalog artifacts must share extranonce1 and extranonce2 size"
+                )
+            if int(candidate.block_hash, 16) > share_target:
+                raise ValueError(
+                    "configured share difficulty is higher than an artifact's "
+                    "winning hash difficulty"
+                )
+
+    async def replace_catalog(
+        self,
+        artifacts: Sequence[ReplayArtifact],
+        *,
+        rotation_seconds: float,
+        advance_on_rediscovery: bool,
+        version_mask: int,
+        version_bits_mode: str,
+        persist: Callable[[], None],
+    ) -> None:
+        """Activate a verified catalog and renegotiate jobs on miner reconnect."""
+        async with self._rotation_lock:
+            persist()
+            previous_task = self._rotation_task
+            if previous_task is not None:
+                previous_task.cancel()
+            for session in self._sessions:
+                session.writer.close()
+            self.artifacts = tuple(artifacts)
+            self.rotation_seconds = rotation_seconds
+            self.advance_on_rediscovery = advance_on_rediscovery
+            self.version_mask = version_mask
+            self.version_bits_mode = version_bits_mode
+            self._run_id = secrets.token_hex(8)
+            self._artifact_index = 0
+            self._job_sequence = 0
+            self._jobs.clear()
+            self._job_served_event.clear()
+            self._rotation_wakeup_event.clear()
+            self._job_served_at = None
+            self._job_served_at_utc = None
+            self.current_job = self._make_job(self.artifacts[0]) if self.artifacts else None
+            self._rotation_task = (
+                asyncio.create_task(self._rotation_loop()) if rotation_seconds > 0 else None
+            )
+            if previous_task is not None:
+                await asyncio.gather(previous_task, return_exceptions=True)
+
     @property
-    def artifact(self) -> ReplayArtifact:
-        return self.current_job.artifact
+    def artifact(self) -> ReplayArtifact | None:
+        return self.current_job.artifact if self.current_job else None
 
     def _make_job(self, artifact: ReplayArtifact) -> ReplayJob:
         self._job_sequence += 1
-        if len(self.artifacts) == 1 and self.rotation_seconds == 0:
-            job_id = artifact.job_id
-        else:
-            job_id = (
-                f"{artifact.job_id}-{self._run_id}-{self._job_sequence:08x}"
-            )
-        job = ReplayJob(job_id=job_id, artifact=artifact, sequence=self._job_sequence)
+        job_id = artifact.job_id
+        if len(self.artifacts) > 1 or self.rotation_seconds or len(job_id) > MAX_JOB_ID_BYTES:
+            job_id = secrets.token_hex(12)
+        job = ReplayJob(
+            job_id=job_id,
+            artifact=artifact,
+            run_id=self._run_id,
+            catalog_pass=(self._job_sequence - 1) // len(self.artifacts) + 1,
+        )
         self._jobs[job_id] = job
         while len(self._jobs) > 64:
             del self._jobs[next(iter(self._jobs))]
@@ -182,11 +224,14 @@ class StratumServer:
             port,
             limit=MAX_MESSAGE_SIZE,
         )
+        self._listener = listener
         if self.rotation_seconds > 0:
             self._rotation_task = asyncio.create_task(self._rotation_loop())
         return listener
 
     async def stop(self) -> None:
+        if self._listener is not None:
+            self._listener.close()
         if self._rotation_task is not None:
             self._rotation_task.cancel()
             try:
@@ -199,17 +244,20 @@ class StratumServer:
         for session in list(self._sessions):
             try:
                 await session.writer.wait_closed()
-            except (ConnectionError, BrokenPipeError):
+            except ConnectionError:
                 pass
+        if self._listener is not None:
+            await self._listener.wait_closed()
+            self._listener = None
 
     async def _rotation_loop(self) -> None:
         while True:
             if self._job_served_event is None:
                 raise RuntimeError("server has not been started")
             await self._job_served_event.wait()
-            expected_job_id = self.current_job.job_id
+            job = self.current_job
             served_at = self._job_served_at
-            if served_at is None:
+            if job is None or served_at is None:
                 continue
             remaining = max(0.0, self.rotation_seconds - (time.monotonic() - served_at))
             if self._rotation_wakeup_event is None:
@@ -222,7 +270,7 @@ class StratumServer:
                 continue
             except asyncio.TimeoutError:
                 pass
-            await self.rotate(expected_job_id=expected_job_id)
+            await self.rotate(expected_job_id=job.job_id)
             if (
                 self._catalog_complete_event is not None
                 and self._catalog_complete_event.is_set()
@@ -235,7 +283,7 @@ class StratumServer:
         await self._catalog_complete_event.wait()
 
     def mark_job_served(self, job: ReplayJob) -> None:
-        if job.job_id == self.current_job.job_id and self._job_served_event is not None:
+        if job is self.current_job and self._job_served_event is not None:
             if not self._job_served_event.is_set():
                 self._job_served_at = time.monotonic()
                 self._job_served_at_utc = datetime.now(timezone.utc).isoformat()
@@ -251,6 +299,8 @@ class StratumServer:
         )
         sessions = []
         for session in sorted(self._sessions, key=lambda item: item.session_id):
+            if session.writer.is_closing():
+                continue
             sessions.append(
                 {
                     "session_id": session.session_id,
@@ -260,30 +310,41 @@ class StratumServer:
                     "subscribed": session.subscribed,
                     "authorized": session.authorized,
                     "job_id": session.current_job_id,
+                    "user_agent": session.user_agent,
+                    "last_share_at": session.last_share_at,
+                    "accepted_shares": session.accepted_shares,
+                    "rejected_shares": session.rejected_shares,
+                    "duplicate_shares": session.duplicate_shares,
+                    "rediscoveries": session.rediscoveries,
+                    "version_mask": f"{self.version_mask:08x}" if session.version_rolling_negotiated else None,
                 }
             )
+        job = self.current_job
+        mode = "empty"
+        if job is not None:
+            mode = "single" if self.rotation_seconds == 0 else "loop" if self.loop_catalog else "once"
         return {
-            "catalog_index": self._artifact_index,
+            "catalog_index": self._artifact_index if job else None,
             "catalog_total": len(self.artifacts),
-            "catalog_mode": "loop" if self.loop_catalog else "once",
+            "catalog_mode": mode,
             "run_id": self._run_id,
-            "pass": (self.current_job.sequence - 1) // len(self.artifacts) + 1,
-            "job_id": self.current_job.job_id,
+            "pass": job.catalog_pass if job else None,
+            "job_id": job.job_id if job else None,
             "job_served_at": self._job_served_at_utc,
             "job_elapsed_seconds": elapsed,
             "rotation_seconds": self.rotation_seconds,
             "difficulty": self.difficulty,
             "accepted_shares": self.accepted_shares,
             "rejected_shares": self.rejected_shares,
+            "duplicate_shares": self.duplicate_shares,
             "rediscoveries": self.rediscoveries,
             "sessions": sessions,
         }
 
     async def rotate(self, *, expected_job_id: str | None = None) -> None:
-        if self._rotation_lock is None:
-            self._rotation_lock = asyncio.Lock()
         async with self._rotation_lock:
-            if expected_job_id is not None and self.current_job.job_id != expected_job_id:
+            job = self.current_job
+            if job is None or (expected_job_id is not None and job.job_id != expected_job_id):
                 return
             if self._job_served_event is None or not self._job_served_event.is_set():
                 return
@@ -299,15 +360,16 @@ class StratumServer:
             self._job_served_at = None
             self._job_served_at_utc = None
             self.current_job = self._make_job(self.artifacts[self._artifact_index])
-            for session in list(self._sessions):
-                session.seen_submissions = {
-                    item for item in session.seen_submissions if item[0] in self._jobs
+            connected = []
+            for session in self._sessions:
+                session.share_outcomes = {
+                    key: reason for key, reason in session.share_outcomes.items()
+                    if key[0] in self._jobs
                 }
-                if session.subscribed and session.authorized:
-                    try:
-                        await session.send_job(self.current_job)
-                    except (ConnectionError, BrokenPipeError):
-                        pass
+                if session.job_sent and not session.writer.is_closing():
+                    connected.append(session.send_job(self.current_job))
+            if connected:
+                await asyncio.gather(*connected)
 
     async def _accept(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -335,11 +397,15 @@ class StratumServer:
         result: ShareResult,
         job: ReplayJob,
     ) -> None:
+        session.last_share_at = datetime.now(timezone.utc).isoformat()
         if result.accepted:
             self.accepted_shares += 1
+            session.accepted_shares += 1
         else:
             self.rejected_shares += 1
+            session.rejected_shares += 1
         if result.artifact_rediscovered:
+            session.rediscoveries += 1
             self.rediscoveries += 1
             LOGGER.warning(
                 "ARTIFACT REDISCOVERED height=%s hash=%s worker=%s nonce=%08x extranonce2=%s",
@@ -369,7 +435,6 @@ class StratumServer:
             )
 
         if self.tracker is not None:
-            self.tracker.record_share(worker=submission.worker, accepted=result.accepted)
             if result.artifact_rediscovered:
                 self.tracker.record_discovery(
                     worker=submission.worker,
@@ -377,10 +442,13 @@ class StratumServer:
                     height=job.artifact.height,
                     nonce=submission.nonce,
                     extranonce2=submission.extranonce2_hex,
-                    job_id=job.job_id,
-                    run_id=self._run_id,
-                    catalog_pass=(job.sequence - 1) // len(self.artifacts) + 1,
+                    job_id=job.tracking_id,
+                    run_id=job.run_id,
+                    catalog_pass=job.catalog_pass,
+                    count_as_share=True,
                 )
+            else:
+                self.tracker.record_share(worker=submission.worker, accepted=result.accepted)
 
         if self.on_share is not None:
             callback_result = self.on_share(session, submission, result)
@@ -398,6 +466,7 @@ class StratumSession:
         writer: asyncio.StreamWriter,
     ):
         self.server = server
+        self.run_id = server._run_id
         self.session_id = session_id
         self.reader = reader
         self.writer = writer
@@ -406,9 +475,18 @@ class StratumSession:
         self.job_sent = False
         self.version_rolling_negotiated = False
         self.worker: str | None = None
+        self.user_agent: str | None = None
+        self.last_share_at: str | None = None
+        self.accepted_shares = 0
+        self.rejected_shares = 0
+        self.duplicate_shares = 0
+        self.rediscoveries = 0
+        self.issued_jobs: set[str] = set()
+        self._job_lock = asyncio.Lock()
         self.connected_at = datetime.now(timezone.utc).isoformat()
         self.current_job_id: str | None = None
-        self.seen_submissions: set[tuple[str, str, int, int, int]] = set()
+        # The cached rejection reason is None for a valid share.
+        self.share_outcomes: dict[tuple[str, str, int, int, int], str | None] = {}
         self._send_lock = asyncio.Lock()
         peer = writer.get_extra_info("peername")
         self.peer = str(peer) if peer is not None else "unknown"
@@ -467,6 +545,10 @@ class StratumSession:
                 result = self._configure(params)
                 await self._send_result(request_id, result)
             elif method == "mining.subscribe":
+                if params and isinstance(params[0], str):
+                    self.user_agent = params[0][:200]
+                if not self.server.artifacts:
+                    raise StratumRequestError(-32000, "Pool is waiting for a replay catalog")
                 self.subscribed = True
                 subscription_id = f"artifactpool-{self.session_id:08x}"
                 result = [
@@ -519,6 +601,8 @@ class StratumSession:
     def _authorize(self, params: list[Any]) -> None:
         if not params or not isinstance(params[0], str) or not params[0]:
             raise StratumRequestError(-32602, "worker name is required")
+        if self.worker is not None and self.worker != params[0]:
+            raise StratumRequestError(-32602, "reconnect to change worker name")
         self.worker = params[0]
         self.authorized = True
 
@@ -528,20 +612,34 @@ class StratumSession:
         await self._send_notification(
             "mining.set_difficulty", [self.server.difficulty]
         )
-        await self.send_job(self.server.current_job)
+        while not self.job_sent and not self.writer.is_closing():
+            job = self.server.current_job
+            if job is None:
+                return
+            await self.send_job(job)
 
     async def send_job(self, job: ReplayJob) -> None:
-        await self._send_notification(
-            "mining.notify",
-            job.artifact.notify_params(
-                clean_jobs=True,
-                version_mask=self.server.version_mask,
-                version_bits_mode=self.server.version_bits_mode,
-                job_id=job.job_id,
-            ),
+        async with self._job_lock:
+            if job is not self.server.current_job or self.current_job_id == job.job_id:
+                return
+            try:
+                await self._send_job(job)
+            except ConnectionError:
+                self.writer.close()
+
+    async def _send_job(self, job: ReplayJob) -> None:
+        params = job.artifact.notify_params(
+            clean_jobs=True,
+            version_mask=self.server.version_mask,
+            version_bits_mode=self.server.version_bits_mode,
+            job_id=job.job_id,
         )
+        # Register the job before yielding to a miner submitting a share.
+        await self._send({"id": None, "method": "mining.notify", "params": params}, drain=False)
         self.job_sent = True
         self.current_job_id = job.job_id
+        self.issued_jobs.intersection_update(self.server._jobs)
+        self.issued_jobs.add(job.job_id)
         self.server.mark_job_served(job)
         LOGGER.info(
             "job sent session=%s worker=%s job=%s height=%s difficulty=%s",
@@ -554,12 +652,13 @@ class StratumSession:
         if self.server.tracker is not None and self.worker is not None:
             self.server.tracker.record_attempt(
                 worker=self.worker,
-                job_id=job.job_id,
+                job_id=job.tracking_id,
                 block_hash=job.artifact.block_hash,
                 height=job.artifact.height,
-                run_id=self.server._run_id,
-                catalog_pass=(job.sequence - 1) // len(self.server.artifacts) + 1,
+                run_id=job.run_id,
+                catalog_pass=job.catalog_pass,
             )
+        await self._drain()
 
     async def _submit(self, request_id: Any, params: list[Any]) -> None:
         if not self.subscribed or not self.authorized:
@@ -569,8 +668,12 @@ class StratumSession:
         worker, job_id, extranonce2_value, ntime_value, nonce_value = params[:5]
         if not isinstance(worker, str) or not worker:
             raise StratumRequestError(-32602, "worker name is required")
+        if worker != self.worker:
+            raise StratumRequestError(-32602, "worker does not match the authorized name")
+        if not isinstance(job_id, str):
+            raise StratumRequestError(-32602, "job ID must be a string")
         job = self.server._jobs.get(job_id)
-        if job is None:
+        if job is None or job.run_id != self.run_id or job_id not in self.issued_jobs:
             await self._send_rejection(request_id, "Job not found")
             return
 
@@ -592,12 +695,15 @@ class StratumSession:
             nonce,
             version_bits,
         )
-        if submission_key in self.seen_submissions:
+        if submission_key in self.share_outcomes:
+            reason = self.share_outcomes[submission_key]
+            self.last_share_at = datetime.now(timezone.utc).isoformat()
+            self.server.duplicate_shares += 1
+            self.duplicate_shares += 1
             if self.server.tracker is not None:
                 self.server.tracker.record_duplicate(worker=worker)
-            await self._send_rejection(request_id, "Duplicate share")
+            await self._acknowledge_share(request_id, reason)
             return
-        self.seen_submissions.add(submission_key)
 
         try:
             result = job.artifact.validate_share(
@@ -610,9 +716,13 @@ class StratumSession:
                 version_bits_mode=self.server.version_bits_mode,
             )
         except ValueError as error:
-            await self._send_rejection(request_id, str(error))
+            reason = str(error)
+            self.share_outcomes[submission_key] = reason
+            await self._send_rejection(request_id, reason)
             return
 
+        reason = None if result.accepted else result.reason or "Rejected share"
+        self.share_outcomes[submission_key] = reason
         submission = Submission(
             worker=worker,
             job_id=job_id,
@@ -622,12 +732,15 @@ class StratumSession:
             version_bits=version_bits,
         )
         await self.server.record_share(self, submission, result, job)
-        if result.accepted:
-            await self._send_result(request_id, True)
-        else:
-            await self._send_rejection(request_id, result.reason or "Rejected share")
+        await self._acknowledge_share(request_id, reason)
         if result.artifact_rediscovered and self.server.advance_on_rediscovery:
             await self.server.rotate(expected_job_id=job.job_id)
+
+    async def _acknowledge_share(self, request_id: Any, reason: str | None) -> None:
+        if reason is None:
+            await self._send_result(request_id, True)
+        else:
+            await self._send_rejection(request_id, reason)
 
     async def _send_result(self, request_id: Any, result: Any) -> None:
         await self._send({"id": request_id, "result": result, "error": None})
@@ -650,8 +763,18 @@ class StratumSession:
     async def _send_notification(self, method: str, params: list[Any]) -> None:
         await self._send({"id": None, "method": method, "params": params})
 
-    async def _send(self, message: dict[str, Any]) -> None:
+    async def _send(self, message: dict[str, Any], *, drain: bool = True) -> None:
         payload = json.dumps(message, separators=(",", ":")) + "\n"
         async with self._send_lock:
+            if self.writer.is_closing():
+                raise ConnectionError("miner disconnected")
             self.writer.write(payload.encode("utf-8"))
-            await self.writer.drain()
+            if drain:
+                await self._drain()
+
+    async def _drain(self) -> None:
+        try:
+            await asyncio.wait_for(self.writer.drain(), timeout=5)
+        except asyncio.TimeoutError as error:
+            self.writer.close()
+            raise ConnectionError("miner write timed out") from error

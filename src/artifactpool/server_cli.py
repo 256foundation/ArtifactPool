@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from ipaddress import ip_address
 import logging
+import math
+import re
+import sqlite3
 from pathlib import Path
 
+from . import __version__
 from .catalog import load_catalog
-from .dashboard import DashboardServer, DashboardState
+from .dashboard import DashboardServer, DashboardState, miner_endpoint
+from .operator import Operator
 from .replay import ReplayArtifact, ReplayArtifactError
 from .stratum import StratumServer
 from .tracking import ArtifactTracker
@@ -26,21 +32,44 @@ def _version_mask(value: str) -> int:
     return parsed
 
 
+def _miner_host(value: str) -> str:
+    host = value[1:-1] if value.startswith("[") and value.endswith("]") else value
+    try:
+        address = ip_address(host)
+    except ValueError:
+        if len(host) > 253 or not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.?", host):
+            raise argparse.ArgumentTypeError("enter a miner-facing hostname or IP without a port")
+    else:
+        if address.is_unspecified:
+            raise argparse.ArgumentTypeError("enter a miner-facing address, not a wildcard")
+        scope = getattr(address, "scope_id", None)
+        if scope and not re.fullmatch(r"[A-Za-z0-9_.-]+", scope):
+            raise argparse.ArgumentTypeError("invalid IPv6 interface name")
+    return host
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="artifact-pool",
         description="Serve a verified historical Bitcoin artifact over Stratum V1.",
     )
-    parser.add_argument(
+    parser.add_argument("--version", action="version", version=f"artifactPool {__version__}")
+    sources = parser.add_mutually_exclusive_group()
+    sources.add_argument(
         "--artifact",
         type=Path,
         default=Path("artifacts/block-845484.json"),
         help="verified artifact JSON (default: artifacts/block-845484.json)",
     )
-    parser.add_argument(
+    sources.add_argument(
         "--catalog",
         type=Path,
         help="catalog JSON to rotate instead of serving one artifact",
+    )
+    sources.add_argument(
+        "--empty-catalog",
+        action="store_true",
+        help="wait for a web-built catalog when no saved catalog is active",
     )
     parser.add_argument(
         "--host",
@@ -52,6 +81,11 @@ def _parser() -> argparse.ArgumentParser:
         type=int,
         default=3333,
         help="Stratum TCP port (default: 3333)",
+    )
+    parser.add_argument(
+        "--miner-host",
+        type=_miner_host,
+        help="hostname or IP to display as the Stratum address in the dashboard",
     )
     parser.add_argument(
         "--difficulty",
@@ -101,17 +135,24 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--stats-db",
         type=Path,
-        help="SQLite database for persistent miner/artifact statistics",
+        help="SQLite stats database (default with dashboard: var/artifactpool-stats.sqlite3)",
     )
     parser.add_argument(
         "--dashboard-host",
-        help="dashboard address (default: same as --host)",
+        default="127.0.0.1",
+        help="dashboard address (default: 127.0.0.1)",
     )
     parser.add_argument(
         "--dashboard-port",
         type=int,
         default=8080,
         help="HTTP dashboard port (default: 8080)",
+    )
+    parser.add_argument(
+        "--web-config",
+        type=Path,
+        default=Path("var/operator.json"),
+        help="dashboard settings and active catalog selection (default: var/operator.json)",
     )
     parser.add_argument(
         "--no-dashboard",
@@ -129,15 +170,18 @@ def _parser() -> argparse.ArgumentParser:
 
 async def _serve(
     args: argparse.Namespace,
-    artifacts: list[ReplayArtifact],
+    fallback_artifacts: list[ReplayArtifact],
     tracker: ArtifactTracker | None,
+    operator: Operator | None,
 ) -> None:
-    rotating = args.catalog is not None
+    managed = operator.active_artifacts() if operator else None
+    artifacts = managed or fallback_artifacts
+    rotating = managed is not None or args.catalog is not None
     server = StratumServer(
         artifacts,
         difficulty=args.difficulty,
-        version_mask=args.version_mask,
-        version_bits_mode=args.version_bits_mode,
+        version_mask=0xE000 if managed else args.version_mask,
+        version_bits_mode="bip310" if managed else args.version_bits_mode,
         rotation_seconds=args.rotation_seconds if rotating else 0,
         advance_on_rediscovery=(
             rotating and not args.no_advance_on_rediscovery
@@ -145,11 +189,24 @@ async def _serve(
         loop_catalog=args.catalog_mode == "loop",
         tracker=tracker,
     )
+    if operator is not None:
+        operator.bind(
+            server, fallback_artifacts,
+            rotation_seconds=args.rotation_seconds,
+            advance_on_rediscovery=not args.no_advance_on_rediscovery,
+            fallback_rotation=args.rotation_seconds if args.catalog is not None else 0,
+            fallback_version_mask=args.version_mask,
+            fallback_version_bits_mode=args.version_bits_mode,
+        )
     listener = await server.start(args.host, args.port)
-    dashboard = DashboardServer(DashboardState(server, artifacts, tracker))
-    dashboard_host = args.dashboard_host or args.host
+    dashboard = None
+    dashboard_host = args.dashboard_host
     try:
         if not args.no_dashboard:
+            endpoint = miner_endpoint(listener, args.miner_host)
+            dashboard = DashboardServer(
+                DashboardState(server, artifacts, tracker, endpoint=endpoint), operator
+            )
             await dashboard.start(dashboard_host, args.dashboard_port)
         addresses = ", ".join(
             str(sock.getsockname()) for sock in listener.sockets or []
@@ -160,12 +217,12 @@ async def _serve(
             "catalog_mode=%s",
             addresses,
             len(artifacts),
-            artifacts[0].height,
+            artifacts[0].height if artifacts else None,
             args.difficulty,
-            args.version_mask,
-            args.version_bits_mode,
+            server.version_mask,
+            server.version_bits_mode,
             args.rotation_seconds if rotating else 0,
-            args.catalog_mode if rotating else "single-artifact",
+            server.runtime_status()["catalog_mode"],
         )
         if not args.no_dashboard:
             logging.getLogger("artifactpool").info(
@@ -173,33 +230,35 @@ async def _serve(
                 dashboard_host,
                 args.dashboard_port,
             )
-        async with listener:
-            if rotating and args.catalog_mode == "once":
-                await server.wait_catalog_complete()
-                logging.getLogger("artifactpool").info(
-                    "catalog complete; stopping after %s artifacts",
-                    len(artifacts),
-                )
-            else:
-                await listener.serve_forever()
+        if args.catalog_mode == "once" and (rotating or operator is not None):
+            await server.wait_catalog_complete()
+            logging.getLogger("artifactpool").info(
+                "catalog complete; stopping after %s artifacts",
+                len(server.artifacts),
+            )
+        else:
+            await asyncio.Event().wait()
     finally:
-        await dashboard.stop()
+        if dashboard is not None:
+            await dashboard.stop()
         await server.stop()
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
+    if args.empty_catalog and args.no_dashboard:
+        parser.error("--empty-catalog requires the dashboard")
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
     if args.difficulty <= 0:
         parser.error("--difficulty must be positive")
-    if args.rotation_seconds <= 0:
-        parser.error("--rotation-seconds must be positive")
+    if not math.isfinite(args.rotation_seconds) or args.rotation_seconds <= 0:
+        parser.error("--rotation-seconds must be finite and positive")
     if not 1 <= args.dashboard_port <= 65535:
         parser.error("--dashboard-port must be between 1 and 65535")
     if not args.no_dashboard and args.dashboard_port == args.port and (
-        args.dashboard_host is None or args.dashboard_host == args.host
+        args.dashboard_host == args.host or args.host in ("0.0.0.0", "::")
     ):
         parser.error("Stratum and dashboard ports must differ")
 
@@ -208,23 +267,30 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     try:
-        if args.catalog is None:
+        if args.empty_catalog:
+            artifacts = []
+        elif args.catalog is None:
             artifacts = [ReplayArtifact.load(args.artifact)]
         else:
             artifacts = load_catalog(args.catalog).load_artifacts()
     except (ReplayArtifactError, ValueError) as error:
         parser.exit(1, f"artifact-pool: error: {error}\n")
 
-    tracker = ArtifactTracker(args.stats_db) if args.stats_db is not None else None
-
+    tracker = None
     try:
-        asyncio.run(_serve(args, artifacts, tracker))
+        operator = None if args.no_dashboard else Operator(args.web_config)
+        stats_path = args.stats_db
+        if stats_path is None and operator is not None:
+            stats_path = args.web_config.parent / "artifactpool-stats.sqlite3"
+        if stats_path is not None:
+            tracker = ArtifactTracker(stats_path)
+        asyncio.run(_serve(args, artifacts, tracker, operator))
     except KeyboardInterrupt:
         logging.getLogger("artifactpool").info("artifactPool stopped")
-    except ValueError as error:
+    except (ValueError, sqlite3.Error) as error:
         parser.exit(1, f"artifact-pool: error: {error}\n")
     except OSError as error:
-        parser.exit(1, f"artifact-pool: error: unable to listen: {error}\n")
+        parser.exit(1, f"artifact-pool: error: {error}\n")
     finally:
         if tracker is not None:
             tracker.close()

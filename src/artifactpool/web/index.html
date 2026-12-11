@@ -2,76 +2,217 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="theme-color" content="#11140f">
-  <title>artifactPool · Replay Monitor</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101318">
+  <title>artifactPool · Operator Console</title>
+  <link rel="icon" href="/favicon.png">
   <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" defer></script>
 </head>
 <body>
-  <main>
-    <header class="masthead">
-      <div>
-        <p class="eyebrow">Bitcoin proof-of-work replay</p>
-        <h1>artifact<span>Pool</span></h1>
+  <header class="topbar">
+    <div class="shell topbar-content">
+      <a class="brand" href="#overview" aria-label="artifactPool overview">
+        <img class="dashboard-logo" src="/artifactpool-logo-icon.png" width="48" height="48" alt="">
+        <span>artifact<b>Pool</b></span>
+        <span class="version">0.2</span>
+      </a>
+      <nav aria-label="Main navigation">
+        <a href="#overview" data-view="overview">Overview</a>
+        <a href="#miners" data-view="miners">Miners</a>
+        <a href="#artifacts" data-view="artifacts">Artifacts</a>
+        <a href="#settings" data-view="settings">Settings</a>
+      </nav>
+      <div class="live" id="connection"><i></i><span id="connection-label">Connecting</span></div>
+    </div>
+  </header>
+  <main class="shell">
+    <section id="overview" class="view" aria-labelledby="overview-title">
+      <div class="page-heading">
+        <div><h1 id="overview-title">Pool overview</h1><p>Historical Bitcoin proof-of-work replay</p></div>
+        <a class="button" href="#settings">Configure pool</a>
       </div>
-      <div class="live"><i></i><span id="connection-label">Connecting</span></div>
-    </header>
+      <div class="metrics">
+        <article><span>Catalog position</span><strong id="position">—</strong><small id="pass">Waiting for pool state</small></article>
+        <article><span>Ready miners</span><strong id="miner-count">—</strong><small id="connection-count">Live Stratum sessions</small></article>
+        <article><span>Artifacts rediscovered</span><strong class="accent" id="found-total">—</strong><small id="finds-total">Recorded submissions</small></article>
+        <article><span>Accepted shares</span><strong id="accepted">—</strong><small id="rejected">Current process</small></article>
+      </div>
+      <div class="overview-grid">
+        <section class="panel current-block" aria-labelledby="block-title">
+          <div class="panel-heading">
+            <div><p class="kicker"><i></i>Current artifact</p><h2 id="block-title">Waiting for job</h2></div>
+            <div class="job-timer" id="job-timer"><span id="timer-label">Job timer</span><strong id="countdown">—</strong></div>
+          </div>
+          <div class="panel-body" id="empty-catalog" hidden>
+            <p>Build a catalog in <a href="#settings">Settings</a> to start serving jobs.</p>
+          </div>
+          <div class="panel-body" id="block-details" hidden>
+            <div class="hash-line"><span>Block hash</span><code id="current-hash">—</code></div>
+            <div class="facts facts-block">
+              <div class="coinbase"><span>Coinbase message</span><strong id="coinbase-message">—</strong></div>
+              <div><span>Winning nonce</span><code id="block-nonce">—</code></div>
+              <div><span>Block time</span><strong id="block-time">—</strong></div>
+              <div><span>Network difficulty</span><strong id="network-difficulty">—</strong></div>
+              <div><span>Winning hash difficulty</span><strong id="hash-difficulty">—</strong></div>
+            </div>
+            <details>
+              <summary>Header and coinbase details</summary>
+              <div class="facts details-facts">
+                <div><span>nBits</span><code id="block-nbits">—</code></div>
+                <div><span>Version</span><code id="block-version">—</code></div>
+                <div><span>Merkle branch</span><strong id="merkle-depth">—</strong></div>
+              </div>
+              <span class="muted" id="script-size"></span>
+              <code class="script" id="script-sig">—</code>
+            </details>
+          </div>
+        </section>
+        <section class="panel activity" aria-labelledby="activity-title">
+          <div class="panel-heading">
+            <div><h2 id="activity-title">Latest rediscoveries</h2><p>Exact historical block matches</p></div>
+          </div>
+          <ul class="activity-list" id="activity-list"><li class="empty">Loading rediscovery history…</li></ul>
+          <div class="panel-footer"><a href="#artifacts">View artifact history <span aria-hidden="true">↗</span></a></div>
+        </section>
+      </div>
+    </section>
 
-    <section class="hero" aria-labelledby="current-title">
-      <div class="hero-main">
-        <p class="eyebrow">Now serving</p>
-        <h2 id="current-title">Block —</h2>
-        <p class="hash" id="current-hash">Waiting for pool state</p>
-        <div class="coinbase-message"><span>Coinbase message</span><strong id="coinbase-message">—</strong></div>
-        <div class="block-facts" aria-label="Current block details">
-          <div><span>Block time</span><strong id="block-time">—</strong></div>
-          <div><span>Network difficulty</span><strong id="network-difficulty">—</strong></div>
-          <div><span>Winning hash difficulty</span><strong id="hash-difficulty">—</strong></div>
-          <div><span>nBits</span><strong id="block-nbits">—</strong></div>
-          <div><span>Version</span><strong id="block-version">—</strong></div>
-          <div><span>Winning nonce</span><strong id="block-nonce">—</strong></div>
-          <div><span>Merkle branch</span><strong id="merkle-depth">—</strong></div>
+    <section id="miners" class="view" aria-labelledby="miners-title" hidden>
+      <div class="page-heading"><div><h1 id="miners-title">Miners</h1><p>Connections and worker progress</p></div></div>
+      <section class="panel" aria-labelledby="miner-connect-title">
+        <div class="panel-heading"><div><h2 id="miner-connect-title">Connect a miner</h2><p>Use these settings in AxeOS or another Stratum V1 miner.</p></div></div>
+        <div class="panel-body">
+          <div class="miner-url">
+            <label>Pool URL<input id="miner-url" type="text" readonly placeholder="Waiting for pool address"></label>
+            <button type="button" id="copy-miner-url" disabled>Copy URL</button>
+          </div>
+          <dl class="miner-fields">
+            <div><dt>Stratum host</dt><dd id="miner-host">—</dd></div>
+            <div><dt>Stratum port</dt><dd id="miner-port">—</dd></div>
+            <div><dt>Worker name</dt><dd>bitaxe-01 <small>example</small></dd></div>
+            <div><dt>Password</dt><dd>x</dd></div>
+            <div><dt>Protocol</dt><dd>Stratum V1</dd></div>
+            <div><dt>TLS</dt><dd>Off</dd></div>
+          </dl>
+          <p class="muted" id="miner-address-note">Give each miner a different worker name to track it separately.</p>
+          <p class="feedback" id="miner-copy-feedback" role="status" hidden></p>
         </div>
-        <details class="script-sig"><summary>Parsed coinbase scriptSig · <span id="script-size">—</span></summary><code id="script-sig">—</code></details>
-      </div>
-      <div class="dial" aria-label="Current job time remaining">
-        <strong id="countdown">—</strong><span>seconds</span>
-      </div>
-    </section>
-
-    <section class="metrics" aria-label="Pool summary">
-      <article><span>Catalog position</span><strong id="position">—</strong><small id="pass">—</small></article>
-      <article><span>Connected miners</span><strong id="miner-count">—</strong><small id="mode">—</small></article>
-      <article><span>Found this loop</span><strong id="found-count">—</strong><small id="tested-count">—</small></article>
-      <article><span>Pool difficulty</span><strong id="difficulty">—</strong><small>Stratum share target</small></article>
-    </section>
-
-    <section class="worker-panel">
-      <div class="section-heading">
-        <div><p class="eyebrow">Miner progress</p><h2 id="worker-title">No worker history</h2></div>
-        <label>Worker<select id="worker-select" aria-label="Choose worker"></select></label>
-      </div>
-      <div id="worker-detail" class="worker-detail"></div>
-      <div class="progress-track" aria-label="Catalog completion"><div id="progress-bar"></div></div>
-      <div class="progress-caption"><span id="progress-text">0 of 0 tested</span><span id="progress-percent">0%</span></div>
-    </section>
-
-    <section class="catalog-section">
-      <div class="section-heading catalog-heading">
-        <div><p class="eyebrow">Artifact ledger</p><h2>Current catalog</h2></div>
-        <div class="filters" id="filters" aria-label="Filter artifacts">
-          <button class="active" data-filter="all">All</button><button data-filter="found">Found</button><button data-filter="not_found">Not found</button><button data-filter="pending">Pending</button>
+      </section>
+      <section class="panel">
+        <div class="panel-heading"><div><h2>Connected sessions</h2><p id="miner-description">Waiting for pool state</p></div></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Worker</th><th>State</th><th>Peer / client</th><th>Connected since</th><th>Last share</th><th>Accepted</th><th>Rejected</th><th>Duplicates</th><th>Finds</th></tr></thead>
+            <tbody id="miner-rows"><tr><td colspan="9" class="empty">Loading connections…</td></tr></tbody>
+          </table>
         </div>
+      </section>
+      <section class="panel">
+        <div class="panel-heading">
+          <div><h2>Worker progress</h2><p id="worker-detail">Choose a worker to inspect its catalog progress.</p></div>
+          <label class="compact">Worker<select id="worker-select" disabled></select></label>
+        </div>
+        <div class="panel-body">
+          <progress id="worker-progress" max="100" value="0" aria-label="Catalog progress"></progress>
+          <p class="muted" id="progress-text">No attempts in this pass.</p>
+          <div class="facts" id="worker-facts">
+            <div><span>Found this pass</span><strong id="worker-found">—</strong></div>
+            <div><span>Not found this pass</span><strong id="worker-missed">—</strong></div>
+            <div><span>Found on previous passes</span><strong id="worker-previous">—</strong></div>
+          </div>
+        </div>
+      </section>
+    </section>
+
+    <section id="artifacts" class="view" aria-labelledby="artifacts-title" hidden>
+      <div class="page-heading"><div><h1 id="artifacts-title">Artifacts</h1><p>Rediscovery history and catalog results</p></div></div>
+      <div class="metrics metrics-three">
+        <article><span>Unique blocks found</span><strong class="accent" id="unique-found">—</strong><small id="history-range">Rediscovery history</small></article>
+        <article><span>Rediscovery submissions</span><strong id="discovery-count">—</strong><small>Includes repeat finds</small></article>
+        <article><span>Workers with finds</span><strong id="discovery-workers">—</strong><small>Distinct worker names</small></article>
       </div>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Position</th><th>Block</th><th>This loop</th><th>Previous loops</th><th>Block hash</th><th>Winning nonce</th><th>Block time</th></tr></thead>
-          <tbody id="artifact-rows"><tr><td colspan="7" class="empty">Loading catalog…</td></tr></tbody>
-        </table>
+      <section class="panel">
+        <div class="panel-heading"><div><h2>Recent rediscoveries</h2><p>Latest 50 worker and block pairs</p></div></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Block</th><th>Worker</th><th>Submissions</th><th>First found</th><th>Last found</th><th>Nonce</th><th>Extranonce2</th></tr></thead>
+            <tbody id="discovery-rows"><tr><td colspan="7" class="empty">Loading history…</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="panel">
+        <div class="panel-heading catalog-heading">
+          <div><h2>Current catalog</h2><p id="catalog-note">Waiting for pool state</p></div>
+          <div class="toolbar">
+            <label class="compact">Worker<select id="catalog-worker" disabled></select></label>
+            <label class="compact">This pass
+              <select id="catalog-filter">
+                <option value="all">All outcomes</option><option value="found">Found</option>
+                <option value="not_found">Not found</option><option value="pending">Pending</option>
+              </select>
+            </label>
+            <button type="button" id="follow-job">Go to current</button>
+          </div>
+        </div>
+        <div class="table-wrap" id="ledger">
+          <table>
+            <thead><tr><th>Position</th><th>Block</th><th>This pass</th><th>Previous passes</th><th>Finds</th><th>Block hash</th><th>Nonce</th><th>Block time</th></tr></thead>
+            <tbody id="artifact-rows"><tr><td colspan="8" class="empty">Loading catalog…</td></tr></tbody>
+          </table>
+        </div>
+        <div class="panel-footer pagination">
+          <span id="page-count">—</span>
+          <div><button type="button" id="previous-page" disabled>Previous</button><button type="button" id="next-page" disabled>Next</button></div>
+        </div>
+      </section>
+    </section>
+
+    <section id="settings" class="view" aria-labelledby="settings-title" hidden>
+      <div class="page-heading"><div><h1 id="settings-title">Settings</h1><p>Choose a node and build a catalog of replayable blocks.</p></div></div>
+      <p class="notice" id="operator-unavailable" role="status" hidden></p>
+      <div class="settings-grid" id="operator-panels" hidden>
+        <section class="panel">
+          <div class="panel-heading"><div><h2>Bitcoin node</h2><p id="saved-node">No node saved</p></div></div>
+          <form class="panel-body" id="node-form">
+            <label>Node type<select id="node-kind"><option value="electrum">Electrum server</option><option value="core">Bitcoin Core RPC</option></select></label>
+            <label><span id="endpoint-label">Server address</span><input id="node-endpoint" required maxlength="2048" spellcheck="false" placeholder="127.0.0.1:50001"></label>
+            <label class="checkbox" id="tls-option"><input type="checkbox" id="node-tls"> Use TLS</label>
+            <div id="cookie-option" hidden>
+              <label>RPC cookie path <small>Optional</small><input id="node-cookie" maxlength="2048" spellcheck="false" placeholder="~/.bitcoin/.cookie"></label>
+              <p class="muted">Use a cookie on the pool host or set <code>BITCOIN_RPC_USER</code> and <code>BITCOIN_RPC_PASSWORD</code> in the pool environment.</p>
+            </div>
+            <div class="actions"><button class="primary" id="save-node">Save node</button><button type="button" id="check-node">Test connection</button></div>
+            <p class="feedback" id="node-feedback" role="status"></p>
+          </form>
+        </section>
+        <section class="panel">
+          <div class="panel-heading"><div><h2>Block search</h2><p>Gamma 601 compatibility profile</p></div></div>
+          <form class="panel-body" id="search-form">
+            <div class="form-grid">
+              <label>Start height<input type="number" id="start-height" required min="0" step="1"></label>
+              <label>End height<input type="number" id="end-height" min="0" step="1" placeholder="Node tip"></label>
+              <label>Nonce byte maximum<input type="number" id="nonce-byte-max" required min="0" max="255" step="1"></label>
+              <label>Maximum artifacts<input type="number" id="max-artifacts" min="1" step="1" placeholder="No limit"></label>
+            </div>
+            <p class="muted">Filters the second-lowest byte of the historical nonce. The search stops at the artifact limit or the end height.</p>
+            <div class="actions"><button class="primary" id="start-search">Start search</button><button type="button" id="cancel-search" hidden>Cancel search</button></div>
+            <p class="feedback" id="search-feedback" role="status"></p>
+            <progress id="scan-progress" aria-label="Search progress" hidden></progress>
+          </form>
+        </section>
+        <section class="panel catalog-control">
+          <div class="panel-heading"><div><h2>Replay catalog</h2><p id="active-catalog">Using the startup artifact or catalog</p></div></div>
+          <div class="panel-body">
+            <p id="latest-build">No web catalog built yet.</p>
+            <p class="muted">Switching catalogs reconnects miners so they can negotiate the new jobs.</p>
+            <div class="actions"><button class="primary" type="button" id="activate-catalog" disabled>Use catalog</button><button type="button" id="restore-catalog" disabled>Restore startup catalog</button></div>
+            <p class="feedback" id="catalog-feedback" role="status"></p>
+          </div>
+        </section>
       </div>
     </section>
-    <footer><span>Read-only monitor</span><span id="updated">Not yet updated</span></footer>
+    <footer><span id="updated">Waiting for pool state</span></footer>
   </main>
-  <script src="/dashboard.js" defer></script>
 </body>
 </html>

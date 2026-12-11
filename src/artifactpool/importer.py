@@ -15,7 +15,6 @@ from .bitcoin import (
     difficulty_for_target,
     fold_merkle_branch,
     merkle_branch,
-    merkle_root,
     parse_block,
     parse_header,
     parse_transaction_bytes,
@@ -138,7 +137,7 @@ def _build_artifact(
     computed_merkle_root = fold_merkle_branch(coinbase.txid_internal, branch)
     if computed_merkle_root != header.merkle_root_internal:
         raise ArtifactImportError(
-            "coinbase Merkle proof does not match the block header"
+            "coinbase Merkle proof does not reproduce the block header's Merkle root"
         )
 
     try:
@@ -256,11 +255,6 @@ def import_raw_block(raw_block: bytes, *, height: int | None = None) -> dict[str
         raise ArtifactImportError(str(error)) from error
 
     transaction_hashes = [transaction.txid_internal for transaction in block.transactions]
-    computed_merkle_root = merkle_root(transaction_hashes)
-    if computed_merkle_root != block.header.merkle_root_internal:
-        raise ArtifactImportError(
-            "computed transaction Merkle root does not match the block header"
-        )
     branch = merkle_branch(transaction_hashes, 0)
     return _build_artifact(
         block.header,

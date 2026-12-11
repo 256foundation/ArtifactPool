@@ -7,11 +7,17 @@ import json
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 class BitcoinRPCError(RuntimeError):
     """Raised when Bitcoin Core cannot be reached or rejects an RPC call."""
+
+
+class _NoRPCRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # A node endpoint may be authenticated. Keep credentials on that endpoint.
+        return None
 
 
 class BitcoinRPC:
@@ -26,6 +32,7 @@ class BitcoinRPC:
     ):
         self.url = url.rstrip("/") + "/"
         self.timeout = timeout
+        self._opener = build_opener(_NoRPCRedirect())
 
         if cookie_path is not None:
             try:
@@ -58,7 +65,7 @@ class BitcoinRPC:
         request = Request(self.url, data=body, headers=headers, method="POST")
 
         try:
-            with urlopen(request, timeout=self.timeout) as response:
+            with self._opener.open(request, timeout=self.timeout) as response:
                 payload = json.load(response)
         except HTTPError as error:
             if error.code == 401:
@@ -92,7 +99,7 @@ class BitcoinRPC:
 
     def raw_block(self, block: str | int) -> tuple[bytes, int | None]:
         height: int | None = None
-        if isinstance(block, int) or str(block).isdigit():
+        if isinstance(block, int) or (len(block) != 64 and block.isascii() and block.isdecimal()):
             height = int(block)
             block_hash = self.call("getblockhash", height)
         else:

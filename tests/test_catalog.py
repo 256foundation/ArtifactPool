@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import json
 from pathlib import Path
 import tempfile
 import unittest
 
-from artifactpool.catalog import CATALOG_SCHEMA, CATALOG_VERSION, load_catalog
+from artifactpool.bitcoin import parse_header
+from artifactpool.catalog import (
+    CATALOG_SCHEMA, CATALOG_VERSION, build_catalog_from_source, load_catalog,
+)
 from artifactpool.replay import ReplayArtifact
 from artifactpool.stratum import StratumServer
 from artifactpool.tracking import ArtifactTracker
@@ -44,6 +48,41 @@ class CatalogAndTrackingTests(unittest.TestCase):
             artifacts = catalog.load_artifacts()
             self.assertEqual(1, len(artifacts))
             self.assertEqual(845123, artifacts[0].height)
+
+    def test_artifact_limit_counts_successful_compatible_imports(self) -> None:
+        rejected = json.loads(ARTIFACT_845123.read_text())
+        accepted = json.loads(ARTIFACT_845484.read_text())
+        first_height = accepted["block"]["height"] - 1
+        rejected["block"]["height"] = first_height
+        # Move one byte across the split while keeping the exact historical coinbase.
+        replay = rejected["replay"]
+        replay["extranonce1"] += replay["winning_extranonce2"]
+        replay["winning_extranonce2"] = replay["coinbase2"][:2]
+        replay["coinbase2"] = replay["coinbase2"][2:]
+        first = parse_header(bytes.fromhex(rejected["block"]["header"]["raw_hex"]))
+        second = parse_header(bytes.fromhex(accepted["block"]["header"]["raw_hex"]))
+
+        class Source:
+            def headers(self, start_height, end_height):
+                yield first_height, first
+                # Simulate the scan's adjacent-header link between the fixed fixtures.
+                yield first_height + 1, replace(second, previous_hash_internal=first.hash_internal)
+                raise AssertionError("search continued past the artifact limit")
+
+            def artifact(self, height, header):
+                return rejected if height == first_height else accepted
+
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            path = build_catalog_from_source(
+                Source(), output_dir=output, start_height=first_height,
+                end_height=first_height + 2, nonce_byte_max=255, max_artifacts=1,
+            )
+            catalog = load_catalog(path)
+            self.assertEqual(2, catalog.metadata["scanned_headers"])
+            self.assertEqual(2, catalog.metadata["header_candidates"])
+            self.assertEqual([ReplayArtifact.load(ARTIFACT_845484)], catalog.load_artifacts())
+            self.assertEqual(1, len(list((output / "artifacts").iterdir())))
 
     def test_tracker_counts_unique_artifacts(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -129,11 +168,16 @@ class CatalogRotationTests(unittest.IsolatedAsyncioTestCase):
         )
         initial = [await self.receive() for _ in range(5)]
         first_job_id = initial[-1]["params"][0]
+        self.assertLessEqual(len(first_job_id.encode("ascii")), 31)
         await self.server.rotate()
         rotated = await self.receive()
         second_job_id = rotated["params"][0]
         self.assertNotEqual(first_job_id, second_job_id)
-        self.assertIn("artifact-845123", second_job_id)
+        self.assertLessEqual(len(second_job_id.encode("ascii")), 31)
+        self.assertEqual(
+            self.second.notify_params(version_mask=0xE000, job_id=second_job_id),
+            rotated["params"],
+        )
 
         await self.send(
             {

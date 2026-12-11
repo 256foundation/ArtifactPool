@@ -209,11 +209,12 @@ def parse_transaction(reader: ByteReader) -> ParsedTransaction:
     full = reader.payload[start : reader.position]
     stripped_bytes = bytes(stripped)
 
+    txid = sha256d(stripped_bytes)
     return ParsedTransaction(
         full=full,
         stripped=stripped_bytes,
-        txid_internal=sha256d(stripped_bytes),
-        wtxid_internal=sha256d(full),
+        txid_internal=txid,
+        wtxid_internal=sha256d(full) if has_witness else txid,
         has_witness=has_witness,
         input_count=input_count,
         first_input_prev_hash=first_prev_hash,

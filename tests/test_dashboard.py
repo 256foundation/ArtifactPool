@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 from artifactpool.dashboard import (
     DashboardServer,
     DashboardState,
     artifact_block_details,
+    miner_endpoint,
 )
 from artifactpool.replay import ReplayArtifact
 from artifactpool.tracking import ArtifactTracker
@@ -50,6 +53,30 @@ class FakeStratumServer:
                 }
             ],
         }
+
+
+class MinerEndpointTests(unittest.TestCase):
+    def test_uses_lan_address_and_actual_stratum_port_for_wildcard(self) -> None:
+        listener = Mock(sockets=[
+            Mock(family=socket.AF_INET, **{"getsockname.return_value": ("0.0.0.0", 13333)}),
+        ])
+        with patch("artifactpool.dashboard._interface_address", return_value="192.168.1.204"):
+            self.assertEqual(
+                {"host": "192.168.1.204", "port": 13333,
+                 "url": "stratum+tcp://192.168.1.204:13333", "local_only": False},
+                miner_endpoint(listener),
+            )
+        self.assertEqual(
+            "stratum+tcp://pool.local:13333", miner_endpoint(listener, "pool.local")["url"]
+        )
+
+    def test_formats_ipv6_and_identifies_loopback(self) -> None:
+        listener = Mock(sockets=[
+            Mock(family=socket.AF_INET6, **{"getsockname.return_value": ("::1", 3333, 0, 0)}),
+        ])
+        endpoint = miner_endpoint(listener)
+        self.assertEqual("stratum+tcp://[::1]:3333", endpoint["url"])
+        self.assertTrue(endpoint["local_only"])
 
 
 class DashboardStateTests(unittest.TestCase):
