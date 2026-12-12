@@ -14,6 +14,9 @@ ARTIFACT_PATH = Path(__file__).parents[1] / "artifacts" / "block-845484.json"
 GAMMA_ARTIFACT_PATH = (
     Path(__file__).parents[1] / "artifacts" / "block-845123.json"
 )
+TELEHASH_ARTIFACT_PATH = (
+    Path(__file__).parents[1] / "artifacts" / "block-881423.json"
+)
 EXPECTED_BLOCK_HASH = "00000000000000000000f9d5955aee5c73850dd4ad11dbe56877727724fdf44c"
 
 
@@ -155,6 +158,25 @@ class ReplayArtifactTests(unittest.TestCase):
         )
         self.assertEqual(845123, artifact.height)
         self.assertEqual("a57600c8", f"{artifact.winning_nonce:08x}")
+        self.assertTrue(result.artifact_rediscovered)
+
+    def test_block_881423_reconstructs_known_winner(self) -> None:
+        artifact = ReplayArtifact.load(TELEHASH_ARTIFACT_PATH)
+        mask = 0x0000E000
+        result = artifact.validate_share(
+            extranonce2=artifact.winning_extranonce2,
+            ntime=artifact.ntime,
+            nonce=artifact.winning_nonce,
+            version_bits=artifact.version & mask,
+            version_mask=mask,
+            share_difficulty=256,
+        )
+        self.assertEqual(881423, artifact.height)
+        self.assertEqual(
+            "0000000000000000000269d52c24ea451225613aab095d90d771d4e29aa96cdd",
+            result.hash,
+        )
+        self.assertEqual("ff05fb02", f"{artifact.winning_nonce:08x}")
         self.assertTrue(result.artifact_rediscovered)
 
 
