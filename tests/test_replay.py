@@ -296,6 +296,30 @@ class StratumProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, self.server.rejected_shares)
         self.assertEqual(1, self.server.duplicate_shares)
 
+    async def test_version_bits_outside_mask_count_as_rejected(self) -> None:
+        await self.connect_bitaxe()
+        params = [
+            "bitaxe.test",
+            self.artifact.job_id,
+            "00",
+            "66558eda",
+            "d69f5225",
+            "00002000",
+        ]
+        await self.send({"id": 9, "method": "mining.submit", "params": params})
+        response = await self.receive()
+        self.assertFalse(response["result"])
+        self.assertRegex(response["reject-reason"], "negotiated mask")
+        self.assertEqual(1, self.server.rejected_shares)
+        self.assertEqual(0, self.server.duplicate_shares)
+        self.assertEqual(0, len(self.share_events))
+
+        await self.send({"id": 10, "method": "mining.submit", "params": params})
+        duplicate = await self.receive()
+        self.assertFalse(duplicate["result"])
+        self.assertEqual(1, self.server.rejected_shares)
+        self.assertEqual(1, self.server.duplicate_shares)
+
     async def test_unknown_method_returns_jsonrpc_error(self) -> None:
         await self.send({"id": 8, "method": "unknown.method", "params": []})
         response = await self.receive()
