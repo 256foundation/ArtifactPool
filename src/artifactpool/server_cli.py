@@ -8,6 +8,7 @@ from ipaddress import ip_address
 import logging
 import math
 import re
+import signal
 import sqlite3
 from pathlib import Path
 
@@ -198,10 +199,31 @@ async def _serve(
             fallback_version_mask=args.version_mask,
             fallback_version_bits_mode=args.version_bits_mode,
         )
-    listener = await server.start(args.host, args.port)
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    terminated = False
+    sigterm_registered = False
+
+    def _on_sigterm() -> None:
+        nonlocal terminated, sigterm_registered
+        terminated = True
+        sigterm_registered = False
+        loop.remove_signal_handler(signal.SIGTERM)
+        if task is not None:
+            task.cancel()
+
+    if hasattr(signal, "SIGTERM"):
+        try:
+            loop.add_signal_handler(signal.SIGTERM, _on_sigterm)
+            sigterm_registered = True
+        except (NotImplementedError, ValueError, RuntimeError):
+            pass
+
+    listener = None
     dashboard = None
     dashboard_host = args.dashboard_host
     try:
+        listener = await server.start(args.host, args.port)
         if not args.no_dashboard:
             endpoint = miner_endpoint(listener, args.miner_host)
             dashboard = DashboardServer(
@@ -238,10 +260,17 @@ async def _serve(
             )
         else:
             await asyncio.Event().wait()
+    except asyncio.CancelledError:
+        if not terminated:
+            raise
+        raise KeyboardInterrupt from None
     finally:
+        if sigterm_registered:
+            loop.remove_signal_handler(signal.SIGTERM)
         if dashboard is not None:
             await dashboard.stop()
-        await server.stop()
+        if listener is not None:
+            await server.stop()
 
 
 def main(argv: list[str] | None = None) -> int:
