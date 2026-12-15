@@ -133,6 +133,33 @@ class ReplayArtifactTests(unittest.TestCase):
         )
         self.assertTrue(result.artifact_rediscovered)
 
+    def test_bip310_roll_zero_misses_masked_historical_bits(self) -> None:
+        mask = 0x1FFFE000
+        notify = self.artifact.notify_params(version_mask=mask)
+        self.assertEqual("20000000", notify[5])
+        result = self.artifact.validate_share(
+            extranonce2=self.artifact.winning_extranonce2,
+            ntime=self.artifact.ntime,
+            nonce=self.artifact.winning_nonce,
+            version_bits=0,
+            version_mask=mask,
+            share_difficulty=256,
+        )
+        self.assertFalse(result.artifact_rediscovered)
+
+    def test_bitaxe_mode_reconstructs_when_submit_repeats_masked_job_bits(self) -> None:
+        mask = 0x1FFFE000
+        result = self.artifact.validate_share(
+            extranonce2=self.artifact.winning_extranonce2,
+            ntime=self.artifact.ntime,
+            nonce=self.artifact.winning_nonce,
+            version_bits=self.artifact.version & mask,
+            version_mask=mask,
+            share_difficulty=256,
+            version_bits_mode="bitaxe",
+        )
+        self.assertTrue(result.artifact_rediscovered)
+
     def test_tampered_artifact_is_rejected(self) -> None:
         tampered = deepcopy(self.document)
         original = tampered["replay"]["coinbase1"]
