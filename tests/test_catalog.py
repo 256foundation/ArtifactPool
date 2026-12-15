@@ -11,6 +11,7 @@ from artifactpool.bitcoin import parse_header
 from artifactpool.catalog import (
     CATALOG_SCHEMA, CATALOG_VERSION, build_catalog_from_source, load_catalog,
 )
+from artifactpool.catalog_cli import _parser as catalog_cli_parser
 from artifactpool.replay import ReplayArtifact
 from artifactpool.stratum import StratumServer
 from artifactpool.tracking import ArtifactTracker
@@ -262,6 +263,35 @@ class CatalogRotationTests(unittest.IsolatedAsyncioTestCase):
             listener.close()
             await listener.wait_closed()
             await server.stop()
+
+
+class CatalogCliTests(unittest.TestCase):
+    def test_electrum_tls_defaults_off(self) -> None:
+        args = catalog_cli_parser().parse_args(
+            [
+                "--electrum-server",
+                "electrum.example:50001",
+                "--output-dir",
+                "out",
+                "--start-height",
+                "845123",
+            ]
+        )
+        self.assertFalse(args.electrum_tls)
+
+    def test_electrum_tls_flag_enables_ssl(self) -> None:
+        args = catalog_cli_parser().parse_args(
+            [
+                "--electrum-server",
+                "electrum.example:50002",
+                "--output-dir",
+                "out",
+                "--start-height",
+                "845123",
+                "--electrum-tls",
+            ]
+        )
+        self.assertTrue(args.electrum_tls)
 
 
 if __name__ == "__main__":

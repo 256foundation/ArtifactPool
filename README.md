@@ -105,8 +105,9 @@ ssh -N -L 8080:127.0.0.1:8080 user@pool-host
 
 ## Command-line tools
 
-The CLI can build a catalog from a plaintext Electrum endpoint and serve it
-in a separate process.
+The CLI can build a catalog from an Electrum endpoint and serve it in a
+separate process. Use `--electrum-tls` for TLS servers (port 50002 by
+default when no port is given).
 
 ```shell
 artifact-catalog --electrum-server electrum.example:50001 \

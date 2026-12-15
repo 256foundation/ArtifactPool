@@ -28,6 +28,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--nonce-byte-max", type=int, default=4)
     parser.add_argument("--max-artifacts", type=int)
     parser.add_argument("--electrum-timeout", type=float, default=30.0)
+    parser.add_argument(
+        "--electrum-tls",
+        action="store_true",
+        help="connect to the Electrum server with TLS (default port 50002)",
+    )
     return parser
 
 
@@ -49,6 +54,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with ElectrumClient(
             args.electrum_server,
+            use_ssl=args.electrum_tls,
             timeout=args.electrum_timeout,
         ) as client:
             source = ElectrumCatalogSource(client)
