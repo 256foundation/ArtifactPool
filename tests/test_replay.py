@@ -136,6 +136,33 @@ class ReplayArtifactTests(unittest.TestCase):
         )
         self.assertTrue(result.artifact_rediscovered)
 
+    def test_bip310_roll_zero_misses_masked_historical_bits(self) -> None:
+        mask = 0x1FFFE000
+        notify = self.artifact.notify_params(version_mask=mask)
+        self.assertEqual("20000000", notify[5])
+        result = self.artifact.validate_share(
+            extranonce2=self.artifact.winning_extranonce2,
+            ntime=self.artifact.ntime,
+            nonce=self.artifact.winning_nonce,
+            version_bits=0,
+            version_mask=mask,
+            share_difficulty=256,
+        )
+        self.assertFalse(result.artifact_rediscovered)
+
+    def test_bitaxe_mode_reconstructs_when_submit_repeats_masked_job_bits(self) -> None:
+        mask = 0x1FFFE000
+        result = self.artifact.validate_share(
+            extranonce2=self.artifact.winning_extranonce2,
+            ntime=self.artifact.ntime,
+            nonce=self.artifact.winning_nonce,
+            version_bits=self.artifact.version & mask,
+            version_mask=mask,
+            share_difficulty=256,
+            version_bits_mode="bitaxe",
+        )
+        self.assertTrue(result.artifact_rediscovered)
+
     def test_tampered_artifact_is_rejected(self) -> None:
         tampered = deepcopy(self.document)
         original = tampered["replay"]["coinbase1"]
@@ -315,6 +342,30 @@ class StratumProtocolTests(unittest.IsolatedAsyncioTestCase):
             response = await self.receive()
             self.assertFalse(response["result"])
             self.assertEqual("Low difficulty share", response["reject-reason"])
+        self.assertEqual(1, self.server.rejected_shares)
+        self.assertEqual(1, self.server.duplicate_shares)
+
+    async def test_version_bits_outside_mask_count_as_rejected(self) -> None:
+        await self.connect_bitaxe()
+        params = [
+            "bitaxe.test",
+            self.artifact.job_id,
+            "00",
+            "66558eda",
+            "d69f5225",
+            "00002000",
+        ]
+        await self.send({"id": 9, "method": "mining.submit", "params": params})
+        response = await self.receive()
+        self.assertFalse(response["result"])
+        self.assertRegex(response["reject-reason"], "negotiated mask")
+        self.assertEqual(1, self.server.rejected_shares)
+        self.assertEqual(0, self.server.duplicate_shares)
+        self.assertEqual(0, len(self.share_events))
+
+        await self.send({"id": 10, "method": "mining.submit", "params": params})
+        duplicate = await self.receive()
+        self.assertFalse(duplicate["result"])
         self.assertEqual(1, self.server.rejected_shares)
         self.assertEqual(1, self.server.duplicate_shares)
 

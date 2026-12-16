@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
+from io import StringIO
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 
 from artifactpool.bitcoin import parse_header
 from artifactpool.catalog import (
     CATALOG_SCHEMA, CATALOG_VERSION, build_catalog_from_source, load_catalog,
 )
+from artifactpool.catalog_cli import main as catalog_cli_main
 from artifactpool.replay import ReplayArtifact
 from artifactpool.stratum import StratumServer
 from artifactpool.tracking import ArtifactTracker
@@ -262,6 +266,63 @@ class CatalogRotationTests(unittest.IsolatedAsyncioTestCase):
             listener.close()
             await listener.wait_closed()
             await server.stop()
+
+
+class CatalogCliTests(unittest.TestCase):
+    def _run_main(self, argv: list[str]) -> tuple[int, MagicMock]:
+        client = MagicMock()
+        client.__enter__.return_value = client
+        source = MagicMock()
+        source.tip.return_value = {"height": 845123, "timestamp": 1716663999}
+        stdout = StringIO()
+        stderr = StringIO()
+        with patch(
+            "artifactpool.catalog_cli.ElectrumClient", return_value=client
+        ) as constructor, patch(
+            "artifactpool.catalog_cli.ElectrumCatalogSource", return_value=source
+        ), patch(
+            "artifactpool.catalog_cli.build_catalog_from_source",
+            return_value=Path("out/catalog.json"),
+        ), redirect_stdout(stdout), redirect_stderr(stderr):
+            status = catalog_cli_main(argv)
+        return status, constructor
+
+    def test_electrum_tls_defaults_off(self) -> None:
+        status, constructor = self._run_main(
+            [
+                "--electrum-server",
+                "electrum.example:50001",
+                "--output-dir",
+                "out",
+                "--start-height",
+                "845123",
+            ]
+        )
+        self.assertEqual(0, status)
+        constructor.assert_called_once_with(
+            "electrum.example:50001",
+            use_ssl=False,
+            timeout=30.0,
+        )
+
+    def test_electrum_tls_flag_enables_ssl(self) -> None:
+        status, constructor = self._run_main(
+            [
+                "--electrum-server",
+                "electrum.example:50002",
+                "--output-dir",
+                "out",
+                "--start-height",
+                "845123",
+                "--electrum-tls",
+            ]
+        )
+        self.assertEqual(0, status)
+        constructor.assert_called_once_with(
+            "electrum.example:50002",
+            use_ssl=True,
+            timeout=30.0,
+        )
 
 
 if __name__ == "__main__":

@@ -718,6 +718,19 @@ class StratumSession:
         except ValueError as error:
             reason = str(error)
             self.share_outcomes[submission_key] = reason
+            self.last_share_at = datetime.now(timezone.utc).isoformat()
+            self.server.rejected_shares += 1
+            self.rejected_shares += 1
+            LOGGER.info(
+                "share rejected worker=%s reason=%s en2=%s nonce=%08x version_bits=%08x",
+                worker,
+                reason,
+                extranonce2_hex,
+                nonce,
+                version_bits,
+            )
+            if self.server.tracker is not None:
+                self.server.tracker.record_share(worker=worker, accepted=False)
             await self._send_rejection(request_id, reason)
             return
 
